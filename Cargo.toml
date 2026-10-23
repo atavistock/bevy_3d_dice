@@ -5,6 +5,7 @@ version = "0.5.0"
 edition = "2024"
 license = "BSD-2-Clause-Patent"
 repository = "https://github.com/atavistock/bevy_3d_dice"
+exclude = ["assets/fiery_diceset.glb", "assets/frosty_diceset.glb"]
 
 [features]
 # Each feature embeds the indicated diceset gltf into the binary so callers
