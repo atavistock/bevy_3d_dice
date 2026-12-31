@@ -7,13 +7,6 @@ license = "BSD-2-Clause-Patent"
 repository = "https://github.com/atavistock/bevy_3d_dice"
 
 [features]
-# Embeds the template dice (about 1 MB) that every `DiceLook` is painted on.
-template = []
-# Each of these also picks the look of the default arena.
-plain_white = ["template"]
-halloween = ["template"]
-metal = ["template"]
-clear_orange = ["template"]
 # Embeds and plays a click for every impact (about 170 KB); the host needs Bevy's AudioPlugin.
 sounds = ["bevy/bevy_audio", "bevy/wav"]
 
@@ -58,24 +51,8 @@ bevy = { version = "0.20", default-features = false, features = [
 ] }
 
 [[example]]
-name = "simple_d20"
-required-features = ["plain_white"]
-
-[[example]]
 name = "tabletop"
-required-features = ["plain_white", "sounds"]
-
-[[example]]
-name = "dice_expressions"
-required-features = ["plain_white"]
-
-[[example]]
-name = "isolated_layer"
-required-features = ["plain_white"]
-
-[[example]]
-name = "two_arenas"
-required-features = ["template"]
+required-features = ["sounds"]
 
 [profile.dev]
 opt-level = 1

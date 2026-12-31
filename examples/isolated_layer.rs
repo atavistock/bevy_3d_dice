@@ -8,7 +8,7 @@
 //! - You want a HUD-style camera that only renders the dice.
 //! - Split-screen: each player's arena draws on a different layer.
 //!
-//! Run: `cargo run --example isolated_layer --features plain_white`
+//! Run: `cargo run --example isolated_layer`
 
 use bevy::prelude::*;
 use bevy_3d_dice::render::{DefaultArena, DiceArena, DicePlugin, DiceRoller, Diceset};

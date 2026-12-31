@@ -13,7 +13,7 @@ Physics-driven 3D dice for Bevy 0.20. Roll a dice expression, watch the dice tum
 ```toml
 [dependencies]
 bevy = "0.20"
-bevy_3d_dice = { version = "0.6", features = ["plain_white"] }
+bevy_3d_dice = "0.6"
 ```
 
 ```rust
@@ -40,8 +40,6 @@ fn main() {
 
 ## Features
 
-- `template`: embeds the built-in dice (about 1 MB) and spawns a default arena for them.
-- `plain_white`, `halloween`, `metal`, `clear_orange`: `template`, plus that look for the default arena.
 - `sounds`: clicks when dice hit the table or each other.
 
 ## Documentation
@@ -55,7 +53,7 @@ fn main() {
 
 ## Examples
 
-Start with `cargo run --example tabletop --features "plain_white sounds"`. The others are [`simple_d20`](examples/simple_d20.rs), [`dice_expressions`](examples/dice_expressions.rs), [`two_arenas`](examples/two_arenas.rs), and [`isolated_layer`](examples/isolated_layer.rs); each file says how to run it.
+Start with `cargo run --example tabletop --features sounds`. The others are [`simple_d20`](examples/simple_d20.rs), [`dice_expressions`](examples/dice_expressions.rs), [`two_arenas`](examples/two_arenas.rs), and [`isolated_layer`](examples/isolated_layer.rs); each file says how to run it.
 
 ## License
 

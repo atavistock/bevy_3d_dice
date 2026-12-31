@@ -6,18 +6,13 @@ use bevy::prelude::*;
 
 use crate::dice::DieKind;
 
-#[cfg(feature = "template")]
-use crate::sim::load_orientations_from_bytes;
-use crate::sim::{DiceOrientations, load_orientations};
+use crate::sim::{DiceOrientations, load_orientations, load_orientations_from_bytes};
 
 use super::look::DiceLook;
-#[cfg(feature = "template")]
 use super::look_file::DiceLooks;
 
 /// Dice geometry, numeral masks, and groove normals that every built-in look is painted on.
-#[cfg(feature = "template")]
 pub const TEMPLATE_BYTES: &[u8] = include_bytes!("../../assets/template_diceset.glb");
-#[cfg(feature = "template")]
 pub const TEMPLATE_FILE: &str = "bevy_3d_dice/template_diceset.glb";
 
 /// A diceset: gltf asset path, face orientations, and an optional [`DiceLook`]
@@ -40,7 +35,6 @@ pub struct Diceset {
 
 impl Diceset {
     /// The built-in dice painted in `look`. Change [`Diceset::look`] later to repaint them.
-    #[cfg(feature = "template")]
     pub fn new(look: DiceLook) -> Self {
         Diceset {
             asset_path: format!("embedded://{TEMPLATE_FILE}"),
@@ -52,7 +46,6 @@ impl Diceset {
 
     /// The built-in dice in a look from `assets/dice_looks.ron`, such as `"plain_white"`.
     /// Panics on an unknown name.
-    #[cfg(feature = "template")]
     pub fn embedded(slug: &str) -> Self {
         let look = DiceLooks::built_in().get(slug);
         Self::new(look.unwrap_or_else(|| panic!("no built-in dice look is called '{slug}'")))

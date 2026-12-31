@@ -1,9 +1,9 @@
 //! The smallest possible bevy_3d_dice setup: add the plugin, spawn a camera,
-//! roll once. With the `plain_white` feature enabled, `DicePlugin` auto-
-//! spawns both a `Diceset` entity and a `DiceArena` tagged as the default,
-//! so `roller.roll_expr(...)` has somewhere to throw the dice.
+//! roll once. `DicePlugin` auto-spawns both a `Diceset` entity and a
+//! `DiceArena` tagged as the default, so `roller.roll_expr(...)` has
+//! somewhere to throw the dice.
 //!
-//! Run: `cargo run --example simple_d20 --features plain_white`
+//! Run: `cargo run --example simple_d20`
 
 use bevy::prelude::*;
 use bevy_3d_dice::render::{DicePlugin, DiceRoller};

@@ -3,7 +3,7 @@
 //! - Space or click: roll.
 //! - L: repaint the dice in the next look, even while they lie on the table.
 //!
-//! Run: `cargo run --example tabletop --features "plain_white sounds"`
+//! Run: `cargo run --example tabletop --features sounds`
 
 use bevy::prelude::*;
 use bevy_3d_dice::render::{DiceLooks, DicePlugin, DiceRoller, Diceset, RollComplete};

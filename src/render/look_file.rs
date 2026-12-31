@@ -107,10 +107,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundled_looks_cover_every_diceset_feature() {
-        for name in ["plain_white", "plain_black", "halloween", "metal", "clear_orange"] {
-            assert!(DiceLooks::built_in().get(name).is_some(), "{name} is missing");
-        }
+    fn bundled_looks_parse_and_include_the_default() {
+        assert!(DiceLooks::built_in().get("plain_white").is_some());
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! - Once the dice settle, the result for each arena is displayed in big
 //!   text centered above that arena's half of the screen.
 //!
-//! Run: `cargo run --example two_arenas --features "plain_white halloween"`
+//! Run: `cargo run --example two_arenas`
 
 use bevy::input::keyboard::KeyboardInput;
 use bevy::prelude::*;
@@ -23,9 +23,8 @@ fn main() {
     App::new()
         .add_plugins((
             DefaultPlugins,
-            // The plugin would otherwise auto-spawn a default arena for the
-            // first enabled embedded diceset. We're spawning two custom
-            // arenas ourselves, so opt out.
+            // The plugin would otherwise auto-spawn a default arena. We're
+            // spawning two custom arenas ourselves, so opt out.
             DicePlugin { spawn_default_arena: false, ..default() },
         ))
         // Scene + arenas in Startup; UI + initial roll in PostStartup so

@@ -1,6 +1,5 @@
 //! Recorded dice playback, background precomputation, and arena lighting.
 
-#[cfg(feature = "template")]
 use std::path::{Path, PathBuf};
 
 use bevy::prelude::*;
@@ -8,9 +7,7 @@ use bevy::prelude::*;
 use super::arena::{DefaultArena, DiceArena, spawn_arena_lights};
 use super::cache::{PrecomputeCache, queue_cached_rolls, update_precompute_cache};
 use super::cached_roll::{PrecomputeRequest, RollFailed, RollRequest};
-use super::diceset::{Diceset, load_diceset_handles};
-#[cfg(feature = "template")]
-use super::diceset::{TEMPLATE_BYTES, TEMPLATE_FILE};
+use super::diceset::{Diceset, TEMPLATE_BYTES, TEMPLATE_FILE, load_diceset_handles};
 use super::look::DiceLook;
 use super::look_file::DiceLooks;
 use super::paint::{DiceTemplates, paint_looks, prepare_templates, request_looks};
@@ -24,10 +21,10 @@ use super::spawn::{SpawnedDie, despawn_orphaned_dice};
 pub struct DicePlugin {
     /// Simulation gravity along Y in m/s^2; `None` defaults to `-60.0`.
     pub gravity: Option<f32>,
-    /// Auto-spawn a [`DiceArena`] + [`DefaultArena`] when a built-in diceset
-    /// feature is enabled. Set `false` when supplying your own arena.
+    /// Auto-spawn a [`DiceArena`] + [`DefaultArena`] with the built-in dice.
+    /// Set `false` when supplying your own arena.
     pub spawn_default_arena: bool,
-    /// Colors and finish of the default arena's dice.
+    /// Colors and finish of the default arena's dice; `plain_white` by default.
     pub look: DiceLook,
     /// Surround each arena with soft boxes for the dice to reflect. Affects
     /// everything inside the arena's box; needs reflection probe support.
@@ -44,16 +41,8 @@ impl Default for DicePlugin {
     }
 }
 
-/// Built-in look named by the first enabled diceset feature.
 fn default_look() -> DiceLook {
-    let name = match () {
-        _ if cfg!(feature = "plain_white") => "plain_white",
-        _ if cfg!(feature = "halloween") => "halloween",
-        _ if cfg!(feature = "metal") => "metal",
-        _ if cfg!(feature = "clear_orange") => "clear_orange",
-        _ => "plain_white",
-    };
-    DiceLooks::built_in().get(name).expect("every diceset feature has a built-in look")
+    DiceLooks::built_in().get("plain_white").expect("plain_white is a built-in look")
 }
 
 /// Default background simulation gravity along Y.
@@ -81,7 +70,6 @@ pub struct ArenaDefaults {
 
 impl Plugin for DicePlugin {
     fn build(&self, app: &mut App) {
-        #[cfg(feature = "template")]
         register_template(app);
 
         app.init_resource::<DiceSimulationGravity>();
@@ -130,7 +118,6 @@ impl Plugin for DicePlugin {
             app.init_resource::<DiceSounds>().add_systems(PostUpdate, play_impacts);
         }
 
-        #[cfg(feature = "template")]
         if self.spawn_default_arena {
             let look = self.look;
             app.add_systems(Startup, move |mut commands: Commands| {
@@ -142,7 +129,6 @@ impl Plugin for DicePlugin {
 }
 
 /// Registers the template gltf with Bevy's embedded asset source.
-#[cfg(feature = "template")]
 fn register_template(app: &mut App) {
     use bevy::asset::io::embedded::EmbeddedAssetRegistry;
     let embedded = app.world().get_resource::<EmbeddedAssetRegistry>().expect(

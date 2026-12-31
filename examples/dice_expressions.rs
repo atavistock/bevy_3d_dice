@@ -8,7 +8,7 @@
 //! human-readable breakdown. Text-input mechanics (Enter/Backspace/typing)
 //! live in `common::TextInput` so they don't clutter the example.
 //!
-//! Run: `cargo run --example dice_expressions --features plain_white`
+//! Run: `cargo run --example dice_expressions`
 
 use bevy::camera::ScalingMode;
 use bevy::prelude::*;
