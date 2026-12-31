@@ -15,7 +15,7 @@ use crate::sim::{DicePhysicsConfig, SpawnConfig};
 
 /// Adds cached roll playback and arena lighting, optionally spawning a default arena.
 pub struct DicePlugin {
-    /// Simulation gravity along Y in m/s^2; `None` defaults to `-23.1`.
+    /// Simulation gravity along Y in m/s^2; `None` defaults to `-60.0`.
     pub gravity: Option<f32>,
     /// Auto-spawn a [`DiceArena`] + [`DefaultArena`] for the enabled embedded
     /// diceset feature. Set `false` when supplying your own arena.
@@ -33,7 +33,7 @@ impl Default for DicePlugin {
 }
 
 /// Default background simulation gravity along Y.
-const DEFAULT_GRAVITY: f32 = -23.1;
+const DEFAULT_GRAVITY: f32 = -60.0;
 
 /// Gravity used only by background dice simulations.
 #[derive(Resource, Clone, Copy, Reflect)]
@@ -148,7 +148,7 @@ mod tests {
         app.add_plugins(DicePlugin { spawn_default_arena: false, ..default() });
         assert!(!app.is_plugin_added::<PhysicsSchedulePlugin>());
         assert!(!app.world().contains_resource::<Gravity>());
-        assert_eq!(app.world().resource::<DiceSimulationGravity>().acceleration, Vec3::new(0.0, -23.1, 0.0));
+        assert_eq!(app.world().resource::<DiceSimulationGravity>().acceleration, Vec3::new(0.0, DEFAULT_GRAVITY, 0.0));
     }
 
     #[test]

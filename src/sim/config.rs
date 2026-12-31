@@ -25,30 +25,29 @@ impl Default for SimulationArena {
     }
 }
 
-/// Tunables for the dice rigid bodies inside an arena. Passed straight to
-/// avian's per-body components when each die spawns.
+/// Tunables for the dice rigid bodies inside an arena.
 #[derive(Clone, Reflect)]
 pub struct DicePhysicsConfig {
     /// Bounciness on collision (0 = no bounce, 1 = elastic).
     pub restitution: f32,
-    /// Surface friction coefficient against the box walls and other dice.
+    /// Grip on the table. Walls and other dice are slicker, so dice slide apart instead of climbing.
     pub friction: f32,
-    /// Per-second decay applied to angular velocity; higher = settles faster.
+    /// Per-second decay of angular velocity on the table; mostly off in the air, stronger late in a roll.
     pub angular_damping: f32,
-    /// Per-second decay applied to linear velocity.
+    /// Per-second decay of linear velocity, applied the same way.
     pub linear_damping: f32,
 }
 
 impl Default for DicePhysicsConfig {
     fn default() -> Self {
-        Self { restitution: 0.30, friction: 0.8, angular_damping: 1.5, linear_damping: 0.3 }
+        Self { restitution: 0.34, friction: 0.42, angular_damping: 0.6, linear_damping: 0.35 }
     }
 }
 
-/// Tunables for the throw when dice enter an arena.
+/// Tunables for the throw. Dice enter as a loose handful from one end of the arena's longer side.
 #[derive(Clone, Reflect)]
 pub struct SpawnConfig {
-    /// Magnitude of the inward horizontal velocity at entry.
+    /// Horizontal speed at entry.
     pub speed: f32,
     /// Minimum horizontal-speed multiplier on `speed`.
     pub speed_min_factor: f32,
@@ -56,18 +55,18 @@ pub struct SpawnConfig {
     pub speed_jitter: f32,
     /// Initial downward velocity as a fraction of `speed`.
     pub vertical_velocity_fraction: f32,
-    /// Angular speed magnitude relative to `speed`.
+    /// Forward spin at entry; 1.0 matches a die already rolling at `speed`.
     pub angular_speed_factor: f32,
 }
 
 impl Default for SpawnConfig {
     fn default() -> Self {
         Self {
-            speed: 8.0,
-            speed_min_factor: 0.85,
-            speed_jitter: 0.3,
-            vertical_velocity_fraction: 0.15,
-            angular_speed_factor: 0.9,
+            speed: 15.0,
+            speed_min_factor: 0.9,
+            speed_jitter: 0.2,
+            vertical_velocity_fraction: 0.1,
+            angular_speed_factor: 0.8,
         }
     }
 }
