@@ -1,4 +1,4 @@
-# bevy_3d_dice
+# Bevy 3D Dice
 
 Physics-driven 3D dice for Bevy 0.20. Roll a dice expression, watch the dice tumble and settle, read the result.
 
@@ -44,12 +44,12 @@ fn main() {
 
 ## Documentation
 
-- [Rolling](docs/rolling.md): reading results, forcing them, seeding.
+- [Rolling](docs/rolling.md): reading results and seeding.
 - [Dice expressions](docs/expressions.md): syntax, modifiers, and rolling without graphics.
 - [Looks](docs/looks.md): colors, metal edges, look files, and your own dice models.
 - [Arenas](docs/arenas.md): size, throw and physics tuning, lighting, and render layers.
 - [Sounds and impacts](docs/sounds.md): volume, your own samples, and effects on impact.
-- [Playback](docs/playback.md): how throws are precomputed, and how to warm them up.
+- [Playback](docs/playback.md): forcing a result and precomputing throws.
 
 ## Examples
 
