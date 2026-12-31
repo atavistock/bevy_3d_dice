@@ -1,8 +1,8 @@
 //! Geometry-preserving rotations for selecting the visible result of a recorded throw.
 
-use std::fmt;
-
-use bevy::math::{Mat3, Quat, Vec3};
+use bevy::math::{FloatOrd, Mat3, Quat, Vec3};
+use itertools::Itertools;
+use thiserror::Error;
 
 use crate::dice::DieKind;
 
@@ -11,26 +11,17 @@ use super::orientations::{DiceOrientations, Face};
 const SYMMETRY_TOLERANCE: f32 = 1e-5;
 
 /// A mesh or orientation table cannot support arbitrary forced results.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 pub enum SymmetryError {
+    #[error("dice face orientations are missing")]
     MissingMetadata,
+    #[error("dice face orientations are incomplete or invalid")]
     InvalidMetadata,
+    #[error("dice mesh vertices are empty or invalid")]
     InvalidGeometry,
+    #[error("dice mesh does not support every face permutation by rotation")]
     AsymmetricGeometry,
 }
-
-impl fmt::Display for SymmetryError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::MissingMetadata => "dice face orientations are missing",
-            Self::InvalidMetadata => "dice face orientations are incomplete or invalid",
-            Self::InvalidGeometry => "dice mesh vertices are empty or invalid",
-            Self::AsymmetricGeometry => "dice mesh does not support every face permutation by rotation",
-        })
-    }
-}
-
-impl std::error::Error for SymmetryError {}
 
 /// Validated local rotations indexed by requested and settled face directions.
 #[derive(Clone, Debug)]
@@ -47,64 +38,47 @@ impl FaceSymmetries {
             return Err(SymmetryError::MissingMetadata);
         }
         let expected_faces = if kind == DieKind::D100 { 10 } else { kind.sides() as usize };
+        let directions: Vec<Vec3> = faces.iter().map(|face| face.direction).collect();
         if faces.len() != expected_faces
-            || faces.iter().any(|face| !face.direction.is_finite() || !face.direction.is_normalized())
+            || !directions.iter().all(|direction| direction.is_finite() && direction.is_normalized())
+            || directions.iter().tuple_combinations().any(|(first, second)| same_point(*first, *second))
         {
             return Err(SymmetryError::InvalidMetadata);
         }
-        let directions: Vec<Vec3> = faces.iter().map(|face| face.direction).collect();
-        let tolerance_squared = SYMMETRY_TOLERANCE * SYMMETRY_TOLERANCE;
-        for (index, direction) in directions.iter().enumerate() {
-            if directions[..index].iter().any(|other| direction.distance_squared(*other) <= tolerance_squared) {
-                return Err(SymmetryError::InvalidMetadata);
-            }
-        }
-        if vertices.len() < 4 || vertices.iter().any(|vertex| !vertex.is_finite()) {
-            return Err(SymmetryError::InvalidGeometry);
-        }
-        let radius = vertices.iter().map(|vertex| vertex.length()).fold(0.0_f32, f32::max);
-        if !radius.is_finite() || radius <= 0.0 {
+        let radius = vertices.iter().map(|vertex| vertex.length()).fold(0.0, f32::max);
+        if !vertices.iter().all(|vertex| vertex.is_finite()) || !radius.is_finite() || radius <= 0.0 {
             return Err(SymmetryError::InvalidGeometry);
         }
         let mut positions: Vec<Vec3> = vertices.iter().map(|vertex| *vertex / radius).collect();
-        positions.sort_unstable_by(|first, second| {
-            first.x.total_cmp(&second.x).then(first.y.total_cmp(&second.y)).then(first.z.total_cmp(&second.z))
-        });
+        positions.sort_unstable_by_key(|position| position.to_array().map(FloatOrd));
         positions.dedup();
         if positions.len() < 4 {
             return Err(SymmetryError::InvalidGeometry);
         }
+
+        // Any rotation that maps a die onto itself takes this pair of faces to another such pair.
         let reference = directions[0];
-        let Some(second) = directions.iter().copied().find(|direction| reference.dot(*direction).abs() < 0.99) else {
-            return Err(SymmetryError::InvalidMetadata);
-        };
-        let reference_frame = direction_frame(reference, second);
-        let reference_dot = reference.dot(second);
+        let second = directions.iter().copied().find(|direction| reference.dot(*direction).abs() < 0.99);
+        let second = second.ok_or(SymmetryError::InvalidMetadata)?;
+        let from_reference = direction_frame(reference, second).transpose();
         let mut corrections = vec![None; faces.len() * faces.len()];
-        for target in directions.iter().copied() {
-            for companion in directions.iter().copied() {
-                if (target.dot(companion) - reference_dot).abs() > SYMMETRY_TOLERANCE {
-                    continue;
-                }
-                let rotation =
-                    Quat::from_mat3(&(direction_frame(target, companion) * reference_frame.transpose())).normalize();
-                if !preserves_positions(rotation, &directions, tolerance_squared)
-                    || !preserves_positions(rotation, &positions, tolerance_squared)
-                {
-                    continue;
-                }
-                for (source_index, source) in directions.iter().enumerate() {
-                    let rotated = rotation * *source;
-                    for (target_index, target) in directions.iter().enumerate() {
-                        if rotated.distance_squared(*target) <= tolerance_squared {
-                            corrections[source_index * faces.len() + target_index].get_or_insert(rotation);
-                        }
-                    }
+        for (&target, &companion) in directions.iter().cartesian_product(&directions) {
+            if (target.dot(companion) - reference.dot(second)).abs() > SYMMETRY_TOLERANCE {
+                continue;
+            }
+            let rotation = Quat::from_mat3(&(direction_frame(target, companion) * from_reference)).normalize();
+            if !maps_onto_itself(rotation, &directions) || !maps_onto_itself(rotation, &positions) {
+                continue;
+            }
+            for (correction, (source, target)) in
+                corrections.iter_mut().zip(directions.iter().cartesian_product(&directions))
+            {
+                if same_point(rotation * *source, *target) {
+                    correction.get_or_insert(rotation);
                 }
             }
         }
-        let corrections =
-            corrections.into_iter().collect::<Option<Vec<_>>>().ok_or(SymmetryError::AsymmetricGeometry)?;
+        let corrections = corrections.into_iter().collect::<Option<_>>().ok_or(SymmetryError::AsymmetricGeometry)?;
         Ok(Self { faces: faces.to_vec(), corrections })
     }
 
@@ -113,17 +87,10 @@ impl FaceSymmetries {
         if !settled_rotation.is_finite() || !settled_rotation.is_normalized() {
             return None;
         }
-        let source_index = self.faces.iter().position(|face| face.label == desired_label)?;
-        let mut target_index = 0;
-        let mut highest = f32::NEG_INFINITY;
-        for (index, face) in self.faces.iter().enumerate() {
-            let height = (settled_rotation * face.direction).y;
-            if height > highest {
-                highest = height;
-                target_index = index;
-            }
-        }
-        Some(self.corrections[source_index * self.faces.len() + target_index])
+        let source = self.faces.iter().position(|face| face.label == desired_label)?;
+        let heights = self.faces.iter().map(|face| (settled_rotation * face.direction).y);
+        let target = heights.position_max_by(f32::total_cmp)?;
+        Some(self.corrections[source * self.faces.len() + target])
     }
 }
 
@@ -132,11 +99,15 @@ fn direction_frame(first: Vec3, second: Vec3) -> Mat3 {
     Mat3::from_cols(first, tangent, first.cross(tangent))
 }
 
-fn preserves_positions(rotation: Quat, positions: &[Vec3], tolerance_squared: f32) -> bool {
-    positions.iter().all(|position| {
-        let rotated = rotation * *position;
-        positions.iter().any(|candidate| rotated.distance_squared(*candidate) <= tolerance_squared)
+fn maps_onto_itself(rotation: Quat, points: &[Vec3]) -> bool {
+    points.iter().all(|point| {
+        let rotated = rotation * *point;
+        points.iter().any(|candidate| same_point(rotated, *candidate))
     })
+}
+
+fn same_point(first: Vec3, second: Vec3) -> bool {
+    first.distance_squared(second) <= SYMMETRY_TOLERANCE * SYMMETRY_TOLERANCE
 }
 
 #[cfg(test)]
@@ -168,7 +139,7 @@ mod tests {
             for desired in orientations.faces(kind) {
                 let correction = symmetries.correction(&desired.label, settled_rotation).unwrap();
                 assert_eq!(orientations.up_face(kind, settled_rotation * correction), Some(desired.label.as_str()));
-                assert!(preserves_positions(correction, vertices, 1e-8));
+                assert!(maps_onto_itself(correction, vertices));
             }
         }
         assert!(symmetries.correction("unknown", Quat::IDENTITY).is_none());
@@ -202,7 +173,7 @@ mod tests {
 
     #[test]
     fn bundled_dice_support_forced_trajectories() {
-        let bytes = include_bytes!("../../assets/plain_white_diceset.glb");
+        let bytes = include_bytes!("../../assets/template_diceset.glb");
         let json_length = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
         let document: serde_json::Value = serde_json::from_slice(&bytes[20..20 + json_length]).unwrap();
         let binary = &bytes[28 + json_length..];
@@ -226,7 +197,8 @@ mod tests {
                 })
                 .collect();
             check_all_pairs(kind, &orientations, &vertices);
-            let collider = avian3d::prelude::Collider::convex_hull(&vertices).expect("bundled hull");
+            let corners = orientations.face_corners(kind, &vertices);
+            let collider = avian3d::prelude::Collider::convex_hull(&corners).expect("bundled hull");
             for count in if kind == DieKind::D20 { vec![1, 4, 20] } else { vec![1] } {
                 let recording = crate::sim::simulate_throw(crate::sim::SimulationInput {
                     arena: crate::sim::SimulationArena {

@@ -7,16 +7,16 @@ use std::{
 };
 
 use bevy::{
-    asset::AssetEvent,
-    camera::visibility::RenderLayers,
     prelude::*,
     tasks::{AsyncComputeTaskPool, Task, futures::check_ready},
 };
+use itertools::Itertools;
 
 use crate::dice::{DiceRoll, DieKind, RollOutcome};
-use crate::sim::{RecordedThrow, SimulationError, SimulationInput, simulate_throw};
+use crate::sim::{RecordedThrow, SimulationInput, simulate_throw};
 
 use super::{
+    arena::DiceArena,
     cache_assets::{
         CacheKey, GeometryCache, PreparedGeometry, SimulationTemplate, corrections, current_stamp, prepare_geometry,
         snapshot,
@@ -24,11 +24,11 @@ use super::{
     cached_roll::{
         PrecomputeRequest, RollFailed, RollFailure, RollRequest, base_composition, validate_outcome, validate_roll,
     },
-    diceset::{Diceset, GltfAssetHandles},
-    plugin::DiceRenderLayer,
+    diceset::Diceset,
+    playback::Playback,
+    plugin::ArenaDefaults,
     rng::{DiceRng, DiceSimulationRng},
     roller::RollComplete,
-    spawn::SpawnedDie,
 };
 
 /// Number of ready recordings retained for each arena and physical dice composition.
@@ -43,6 +43,19 @@ struct CacheEntry {
     geometry: Option<Arc<PreparedGeometry>>,
     ready: VecDeque<RecordedThrow>,
     failure: Option<RollFailure>,
+}
+
+impl CacheEntry {
+    fn uses(&self, template: &Arc<SimulationTemplate>) -> bool {
+        self.template.as_ref().is_some_and(|current| Arc::ptr_eq(current, template))
+    }
+
+    fn needs_refill(&self, now: Duration) -> bool {
+        now >= self.retry_at
+            && self.template.is_some()
+            && self.failure.is_none()
+            && self.ready.len() < PRECOMPUTE_QUEUE_DEPTH
+    }
 }
 
 struct PendingPresentation {
@@ -65,20 +78,11 @@ struct CacheJob {
     task: Task<Result<JobOutput, RollFailure>>,
 }
 
-struct ReadyThrow {
-    template: Arc<SimulationTemplate>,
-    recording: RecordedThrow,
-    rotations: Vec<Quat>,
-    handles: GltfAssetHandles,
-}
-
-struct Playback {
+/// A roll being played, and the template its recording was made from.
+struct ActiveRoll {
     request: PendingPresentation,
     template: Arc<SimulationTemplate>,
-    recording: RecordedThrow,
-    rotations: Vec<Quat>,
-    entities: Vec<Entity>,
-    elapsed: f32,
+    playback: Playback,
 }
 
 /// Holds two ready throws per observed composition and one background refill job per queue.
@@ -87,11 +91,11 @@ pub struct PrecomputeCache {
     entries: HashMap<CacheKey, CacheEntry>,
     shared_geometry: GeometryCache,
     pending: VecDeque<PendingPresentation>,
-    active: HashMap<Entity, Playback>,
+    active: HashMap<Entity, ActiveRoll>,
     resting: HashMap<Entity, Vec<Entity>>,
     jobs: Vec<CacheJob>,
     refill_serial: u64,
-    modified_meshes: HashSet<bevy::asset::AssetId<Mesh>>,
+    modified_meshes: HashSet<AssetId<Mesh>>,
 }
 
 impl PrecomputeCache {
@@ -107,14 +111,12 @@ impl PrecomputeCache {
     }
 
     fn request(&mut self, request: RollRequest, rng: &mut DiceRng) -> Result<(), RollFailure> {
-        validate_roll(&request.roll).map_err(RollFailure::InvalidOutcome)?;
+        validate_roll(&request.roll)?;
         let outcome = request.outcome.unwrap_or_else(|| request.roll.roll_detailed(rng));
-        validate_outcome(&request.roll, &outcome).map_err(RollFailure::InvalidOutcome)?;
+        validate_outcome(&request.roll, &outcome)?;
         let PhysicalDice { kinds, values } = physical_dice(&outcome);
         let key = CacheKey { arena: request.arena, kinds };
-        if !key.kinds.is_empty() {
-            self.entries.entry(key.clone()).or_default().failure = None;
-        }
+        self.observe(key.clone());
         self.pending.push_back(PendingPresentation {
             roll_id: request.roll_id,
             arena: request.arena,
@@ -126,30 +128,27 @@ impl PrecomputeCache {
         Ok(())
     }
 
+    /// Keeps a queue for `key`, giving it another chance if it had failed.
+    fn observe(&mut self, key: CacheKey) {
+        self.entries.entry(key).or_default().failure = None;
+    }
+
     fn refresh(&mut self, world: &World) {
         self.shared_geometry.invalidate(&self.modified_meshes);
-        self.entries.retain(|key, _| world.get::<super::arena::DiceArena>(key.arena).is_some());
-        self.resting.retain(|arena, _| world.get::<super::arena::DiceArena>(*arena).is_some());
+        self.entries.retain(|key, _| world.get::<DiceArena>(key.arena).is_some());
+        self.resting.retain(|arena, _| world.get::<DiceArena>(*arena).is_some());
         for (key, entry) in self.entries.iter_mut() {
             let stamp = current_stamp(world, key);
-            let unchanged = match (&stamp, &entry.template) {
-                (Ok(Some(stamp)), Some(template)) => template.stamp == *stamp && !stamp.uses_any(&self.modified_meshes),
-                _ => false,
-            };
-            if unchanged {
+            if let (Ok(Some(stamp)), Some(template)) = (&stamp, &entry.template)
+                && template.stamp == *stamp
+                && !stamp.uses_any(&self.modified_meshes)
+            {
                 continue;
             }
-            entry.retry_failures = 0;
-            entry.retry_at = Duration::ZERO;
-            entry.ready.clear();
-            entry.geometry = None;
-            entry.template = None;
-            entry.failure = None;
-            let template = match stamp {
-                Ok(Some(stamp)) => snapshot(world, key, stamp, &mut self.shared_geometry).map(Some),
-                Ok(None) => Ok(None),
-                Err(err) => Err(err),
-            };
+            *entry = CacheEntry { last_refill: entry.last_refill, ..default() };
+            let template = stamp.and_then(|stamp| {
+                stamp.map(|stamp| snapshot(world, key, stamp, &mut self.shared_geometry)).transpose()
+            });
             match template {
                 Ok(template) => entry.template = template.map(Arc::new),
                 Err(err) => entry.failure = Some(err),
@@ -159,22 +158,20 @@ impl PrecomputeCache {
     }
 
     fn collect_jobs(&mut self, now: Duration) {
-        let mut idx = 0;
-        while idx < self.jobs.len() {
-            match check_ready(&mut self.jobs[idx].task) {
-                Some(result) => {
-                    let job = self.jobs.swap_remove(idx);
-                    self.finish_job(job, result, now);
-                }
-                None => idx += 1,
-            }
+        let finished: Vec<_> = self
+            .jobs
+            .extract_if(.., |job| job.task.is_finished())
+            .filter_map(|mut job| check_ready(&mut job.task).map(|result| (job, result)))
+            .collect();
+        for (job, result) in finished {
+            self.finish_job(job, result, now);
         }
     }
 
     /// Stores a finished job's result unless its queue changed while it ran.
     fn finish_job(&mut self, job: CacheJob, result: Result<JobOutput, RollFailure>, now: Duration) {
         let Some(entry) = self.entries.get_mut(&job.key) else { return };
-        if !entry.template.as_ref().is_some_and(|template| Arc::ptr_eq(template, &job.template)) {
+        if !entry.uses(&job.template) {
             return;
         }
         match result {
@@ -189,8 +186,8 @@ impl PrecomputeCache {
             Err(err) => {
                 warn!("could not precompute dice for {:?}: {err}", job.key.arena);
                 if err == RollFailure::SimulationFailed {
-                    entry.retry_failures = entry.retry_failures.saturating_add(1);
-                    let delay = Duration::from_millis(250 * (1u64 << entry.retry_failures.saturating_sub(1).min(5)));
+                    let delay = Duration::from_millis(250 << entry.retry_failures.min(5));
+                    entry.retry_failures += 1;
                     entry.retry_at = now.saturating_add(delay);
                 } else {
                     entry.failure = Some(err);
@@ -200,15 +197,9 @@ impl PrecomputeCache {
     }
 
     fn next_refill_key(&self, now: Duration) -> Option<CacheKey> {
-        let needs_refill = |entry: &CacheEntry| {
-            if now < entry.retry_at {
-                return false;
-            }
-            entry.template.is_some() && entry.failure.is_none() && entry.ready.len() < PRECOMPUTE_QUEUE_DEPTH
-        };
         self.entries
             .iter()
-            .filter(|(key, entry)| needs_refill(entry) && !self.jobs.iter().any(|job| &job.key == *key))
+            .filter(|(key, entry)| entry.needs_refill(now) && !self.jobs.iter().any(|job| &job.key == *key))
             .min_by_key(|(key, entry)| {
                 let pending_index = self.pending.iter().position(|request| &request.key == *key);
                 let urgent = entry.ready.is_empty() && pending_index.is_some();
@@ -246,10 +237,6 @@ impl PrecomputeCache {
                 orientations: input.orientations.clone(),
                 gravity: input.gravity,
                 seed,
-            })
-            .map_err(|err| match err {
-                SimulationError::InvalidInput => RollFailure::InvalidGeometry,
-                SimulationError::DidNotSettle => RollFailure::SimulationFailed,
             })?;
             Ok(JobOutput { recording, geometry })
         });
@@ -258,65 +245,39 @@ impl PrecomputeCache {
 
     fn play(&mut self, world: &mut World) {
         let delta = world.resource::<Time>().delta_secs();
-        let mut finished = Vec::new();
-        for (arena, playback) in self.active.iter_mut() {
-            let failure = if world.get::<super::arena::DiceArena>(*arena).is_none() {
-                Some(RollFailure::MissingArena)
-            } else if !self
-                .entries
-                .get(&playback.request.key)
-                .and_then(|entry| entry.template.as_ref())
-                .is_some_and(|template| Arc::ptr_eq(template, &playback.template))
-            {
-                Some(RollFailure::ArenaChanged)
-            } else if playback.entities.iter().any(|entity| world.get::<Transform>(*entity).is_none()) {
-                Some(RollFailure::DiceRemoved)
+        for (arena, mut roll) in std::mem::take(&mut self.active) {
+            let unchanged = self.entries.get(&roll.request.key).is_some_and(|entry| entry.uses(&roll.template));
+            let failure = if world.get::<DiceArena>(arena).is_none() {
+                RollFailure::MissingArena
+            } else if !unchanged {
+                RollFailure::ArenaChanged
+            } else if !roll.playback.is_intact(world) {
+                RollFailure::DiceRemoved
             } else {
-                None
-            };
-            if let Some(failure) = failure {
-                finished.push((*arena, Some(failure)));
+                if roll.playback.advance(world, delta) {
+                    self.resting.insert(arena, roll.playback.into_dice());
+                    complete(world, roll.request);
+                } else {
+                    self.active.insert(arena, roll);
+                }
                 continue;
-            }
-            playback.elapsed = (playback.elapsed + delta).min(playback.recording.duration());
-            for (body, entity) in playback.entities.iter().enumerate() {
-                let Some((position, rotation)) = playback.recording.pose(body, playback.elapsed) else { continue };
-                if let Some(mut transform) = world.get_mut::<Transform>(*entity) {
-                    transform.translation = position;
-                    transform.rotation = rotation * playback.rotations[body];
-                }
-            }
-            if playback.elapsed >= playback.recording.duration() {
-                finished.push((*arena, None));
-            }
-        }
-        for (arena, failure) in finished {
-            let Some(playback) = self.active.remove(&arena) else { continue };
-            if let Some(reason) = failure {
-                for entity in playback.entities {
-                    world.despawn(entity);
-                }
-                fail(world, &playback.request, reason);
-            } else {
-                self.resting.insert(arena, playback.entities);
-                complete(world, playback.request);
-            }
+            };
+            roll.playback.abort(world);
+            fail(world, &roll.request, failure);
         }
     }
 
     fn start_ready(&mut self, world: &mut World) {
         let mut blocked: HashSet<Entity> = self.active.keys().copied().collect();
-        for _ in 0..self.pending.len() {
-            let Some(request) = self.pending.pop_front() else { break };
+        for request in std::mem::take(&mut self.pending) {
             if blocked.contains(&request.arena) {
                 self.pending.push_back(request);
                 continue;
             }
-            match self.take_ready(world, &request) {
-                Ok(Some(throw)) => {
+            match self.start_playback(world, &request) {
+                Ok(Some((template, playback))) => {
                     blocked.insert(request.arena);
-                    let previous = self.resting.remove(&request.arena).unwrap_or_default();
-                    self.active.insert(request.arena, spawn_playback(world, request, throw, previous));
+                    self.active.insert(request.arena, ActiveRoll { request, template, playback });
                 }
                 Ok(None) => {
                     blocked.insert(request.arena);
@@ -327,58 +288,34 @@ impl PrecomputeCache {
         }
     }
 
-    /// Takes the next recording once the request can play it; `None` while the queue is cold.
-    fn take_ready(&mut self, world: &World, request: &PendingPresentation) -> Result<Option<ReadyThrow>, RollFailure> {
-        if world.get::<super::arena::DiceArena>(request.arena).is_none() {
-            return Err(RollFailure::MissingArena);
-        }
+    /// Plays the next recording for `request`; `None` while the queue is cold.
+    fn start_playback(
+        &mut self,
+        world: &mut World,
+        request: &PendingPresentation,
+    ) -> Result<Option<(Arc<SimulationTemplate>, Playback)>, RollFailure> {
+        let arena = world.get::<DiceArena>(request.arena).ok_or(RollFailure::MissingArena)?;
+        let layer = arena.render_layer.unwrap_or(world.resource::<ArenaDefaults>().render_layer);
         let entry = self.entries.get_mut(&request.key).ok_or(RollFailure::MissingArena)?;
         if let Some(reason) = entry.failure.clone()
             && entry.ready.is_empty()
         {
             return Err(reason);
         }
-        let Some((template, geometry)) = entry.template.clone().zip(entry.geometry.clone()) else { return Ok(None) };
-        let Some(recording) = entry.ready.front() else { return Ok(None) };
-        let rotations = corrections(&template, &geometry, recording, &request.values)?;
+        let (Some(template), Some(geometry), Some(recording)) =
+            (entry.template.clone(), &entry.geometry, entry.ready.front())
+        else {
+            return Ok(None);
+        };
+        // The recording stays queued until nothing can fail any more.
+        let corrections = corrections(&template, geometry, recording, &request.values)?;
         let diceset = world.get::<Diceset>(template.arena.diceset).ok_or(RollFailure::MissingDiceset)?;
         let handles = diceset.handles().cloned().ok_or(RollFailure::AssetUnavailable)?;
-        Ok(entry.ready.pop_front().map(|recording| ReadyThrow { template, recording, rotations, handles }))
+        let Some(recording) = entry.ready.pop_front() else { return Ok(None) };
+        let leaving = self.resting.remove(&request.arena).unwrap_or_default();
+        let playback = Playback::start(world, request.arena, recording, corrections, &handles, layer, leaving);
+        Ok(Some((template, playback)))
     }
-}
-
-/// Replaces the arena's previous dice and starts playback at the first recorded pose.
-fn spawn_playback(
-    world: &mut World,
-    request: PendingPresentation,
-    throw: ReadyThrow,
-    previous: Vec<Entity>,
-) -> Playback {
-    let ReadyThrow { template, recording, rotations, handles } = throw;
-    let layer = world
-        .get::<super::arena::DiceArena>(request.arena)
-        .and_then(|arena| arena.render_layer)
-        .unwrap_or(world.resource::<DiceRenderLayer>().layer);
-    for entity in previous {
-        // The host may already have despawned resting dice.
-        let _ = world.try_despawn(entity);
-    }
-    let mut entities = Vec::with_capacity(recording.kinds.len());
-    for (body, kind) in recording.kinds.iter().enumerate() {
-        let Some((position, rotation)) = recording.pose(body, 0.0) else { continue };
-        entities.push(
-            world
-                .spawn((
-                    SpawnedDie { kind: *kind, arena: request.arena },
-                    Mesh3d(handles.mesh(kind.mesh_index())),
-                    MeshMaterial3d(handles.material(kind.mesh_index())),
-                    Transform::from_translation(position).with_rotation(rotation * rotations[body]),
-                    RenderLayers::layer(layer as usize),
-                ))
-                .id(),
-        );
-    }
-    Playback { request, template, recording, rotations, entities, elapsed: 0.0 }
 }
 
 /// Dice as thrown, sorted by mesh index; a d100 splits into tens and ones dice.
@@ -388,19 +325,15 @@ struct PhysicalDice {
 }
 
 fn physical_dice(outcome: &RollOutcome) -> PhysicalDice {
-    let mut dice = Vec::new();
-    for die in outcome.dice.iter() {
+    let dice = outcome.dice.iter().flat_map(|die| {
+        let ones = (DieKind::D10, die.value % 10);
         match die.kind {
-            DieKind::D100 => {
-                dice.push((DieKind::D100, die.value % 100 / 10 * 10));
-                dice.push((DieKind::D10, die.value % 10));
-            }
-            DieKind::D10 => dice.push((DieKind::D10, die.value % 10)),
-            _ => dice.push((die.kind, die.value)),
+            DieKind::D100 => [Some((DieKind::D100, die.value % 100 / 10 * 10)), Some(ones)],
+            DieKind::D10 => [Some(ones), None],
+            kind => [Some((kind, die.value)), None],
         }
-    }
-    dice.sort_by_key(|(kind, _)| kind.mesh_index());
-    let (kinds, values) = dice.into_iter().unzip();
+    });
+    let (kinds, values) = dice.flatten().sorted_by_key(|(kind, _)| kind.mesh_index()).unzip();
     PhysicalDice { kinds, values }
 }
 
@@ -436,15 +369,9 @@ pub fn queue_cached_rolls(
         }
     }
     for request in warming.read() {
-        let kinds = match base_composition(&request.roll) {
-            Ok(kinds) => kinds,
-            Err(err) => {
-                warn!("cannot precompute expression: {err}");
-                continue;
-            }
-        };
-        if !kinds.is_empty() {
-            cache.entries.entry(CacheKey { arena: request.arena, kinds }).or_default().failure = None;
+        match base_composition(&request.roll) {
+            Ok(kinds) => cache.observe(CacheKey { arena: request.arena, kinds }),
+            Err(err) => warn!("cannot precompute expression: {err}"),
         }
     }
 }
@@ -465,8 +392,9 @@ mod tests {
 
     use super::*;
     use crate::dice::RolledDie;
-    use crate::render::DiceArena;
-    use crate::sim::load_orientations_from_bytes;
+    use crate::render::diceset::GltfAssetHandles;
+    use crate::render::{DiceImpact, SpawnedDie};
+    use crate::sim::{ImpactSurface, RecordedImpact, load_orientations_from_bytes};
 
     fn fixture() -> (App, Entity, DiceRoll) {
         let mut app = App::new();
@@ -476,9 +404,10 @@ mod tests {
         app.init_resource::<PrecomputeCache>();
         app.insert_resource(DiceRng::from_seed(1234));
         app.insert_resource(DiceSimulationRng::from_seed(4321));
-        app.insert_resource(DiceRenderLayer { layer: 0 });
+        app.insert_resource(ArenaDefaults { render_layer: 0, studio: false });
         app.add_message::<RollComplete>();
         app.add_message::<RollFailed>();
+        app.add_message::<DiceImpact>();
         app.finish();
         app.cleanup();
         let world = app.world_mut();
@@ -516,8 +445,9 @@ mod tests {
     fn recording() -> RecordedThrow {
         RecordedThrow {
             kinds: vec![DieKind::D6],
-            positions: vec![[0.0, 0.5, 0.0]; 2].into_boxed_slice(),
-            rotations: vec![Quat::IDENTITY.to_array(); 2].into_boxed_slice(),
+            impacts: Box::new([RecordedImpact { time: 0.005, body: 0, strength: 0.5, surface: ImpactSurface::Table }]),
+            positions: [Vec3::Y * 0.5; 2].into(),
+            rotations: [Quat::IDENTITY; 2].into(),
         }
     }
 
@@ -600,6 +530,9 @@ mod tests {
         assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].roll_id, 1);
         assert_eq!(completed[0].outcome.total, 6);
+        let impacts: Vec<_> = world.resource_mut::<Messages<DiceImpact>>().drain().collect();
+        assert_eq!(impacts.len(), 1, "each recorded hit is announced once");
+        assert_eq!(impacts[0].arena, arena);
         assert!(world.resource::<Messages<RollFailed>>().is_empty());
         let diceset = world.get::<DiceArena>(arena).expect("arena").diceset;
         let orientations = world.get::<Diceset>(diceset).expect("diceset").orientations.clone();

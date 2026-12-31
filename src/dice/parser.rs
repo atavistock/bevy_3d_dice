@@ -1,4 +1,4 @@
-use std::fmt;
+use thiserror::Error;
 
 use crate::dice::kind::DieKind;
 use crate::dice::options::{Options, OptionsError};
@@ -8,52 +8,33 @@ use crate::dice::roll::{DiceRoll, DiceTerm};
 pub const MAX_DICE_PER_TERM: u32 = 1000;
 
 /// Failures returned by [`DiceRoll::parse`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub enum ParseError {
     /// Input was empty or whitespace-only.
+    #[error("empty dice expression")]
     Empty,
     /// The expression contains adjustments without any dice terms.
+    #[error("expression must contain at least one dice term")]
     NoDice,
     /// A `d` was followed by a number that doesn't match a supported [`DieKind`].
+    #[error("no die has {0} sides")]
     UnknownDieSides(u32),
     /// A term used a count of zero (e.g. `0d6`).
+    #[error("die count must be at least 1")]
     ZeroCount,
     /// A term's die count exceeded [`MAX_DICE_PER_TERM`].
+    #[error("die count {0} exceeds the limit of {MAX_DICE_PER_TERM}")]
     CountTooLarge(u32),
     /// A literal exceeded `u32` or an adjustment exceeded `-i32::MAX..=i32::MAX`.
+    #[error("numeric literal or accumulated adjustment out of range")]
     Overflow,
     /// A modifier cannot be applied to the term's die kind.
-    InvalidOptions(OptionsError),
+    #[error(transparent)]
+    InvalidOptions(#[from] OptionsError),
     /// Generic syntax error at `position` (byte offset) with a short reason.
+    #[error("malformed expression at byte {position}: {reason}")]
     Malformed { position: usize, reason: &'static str },
 }
-
-impl fmt::Display for ParseError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ParseError::Empty => write!(formatter, "empty dice expression"),
-            ParseError::NoDice => write!(formatter, "expression must contain at least one dice term"),
-            ParseError::UnknownDieSides(sides) => write!(formatter, "no die has {sides} sides"),
-            ParseError::ZeroCount => write!(formatter, "die count must be at least 1"),
-            ParseError::CountTooLarge(count) => {
-                write!(formatter, "die count {count} exceeds the limit of {MAX_DICE_PER_TERM}")
-            }
-            ParseError::Overflow => write!(formatter, "numeric literal or accumulated adjustment out of range"),
-            ParseError::InvalidOptions(OptionsError::KeepZero) => write!(formatter, "keep count must be at least 1"),
-            ParseError::InvalidOptions(OptionsError::RerollNotBelowMax { reroll, sides }) => {
-                write!(formatter, "reroll threshold {reroll} must be below {sides}")
-            }
-            ParseError::InvalidOptions(OptionsError::ExplodeNotAboveMin { explode }) => {
-                write!(formatter, "explode threshold {explode} must be above 1")
-            }
-            ParseError::Malformed { position, reason } => {
-                write!(formatter, "malformed expression at byte {position}: {reason}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ParseError {}
 
 impl DiceRoll {
     /// Parses case-insensitive `NdK` terms with `khN`, `klN`, `rN`, `eN` suffixes and signed adjustments.
@@ -82,7 +63,7 @@ impl DiceRoll {
                         return Err(ParseError::CountTooLarge(count));
                     }
                     let options = lexer.read_options()?;
-                    options.validate_for(kind).map_err(ParseError::InvalidOptions)?;
+                    options.validate_for(kind)?;
                     terms.push(DiceTerm { count, kind, negate, options });
                 }
                 Token::Number(value) => {
@@ -139,16 +120,17 @@ impl<'a> Lexer<'a> {
     }
 
     fn skip_whitespace(&mut self) {
-        while let Some(byte) = self.peek() {
-            if byte.is_ascii_whitespace() {
-                self.cursor += 1;
-            } else {
-                break;
-            }
-        }
+        self.take_while(u8::is_ascii_whitespace);
     }
 
-    // true for `-`, false for `+`.
+    fn take_while(&mut self, accept: impl Fn(&u8) -> bool) -> &'a [u8] {
+        let rest = &self.source[self.cursor..];
+        let length = rest.iter().position(|byte| !accept(byte)).unwrap_or(rest.len());
+        self.cursor += length;
+        &rest[..length]
+    }
+
+    /// True for `-`, false for `+`.
     fn read_sign(&mut self) -> Result<bool, ParseError> {
         let position = self.cursor;
         match self.bump() {
@@ -159,37 +141,27 @@ impl<'a> Lexer<'a> {
     }
 
     fn read_digits(&mut self) -> Result<Option<u32>, ParseError> {
-        let mut value: u32 = 0;
-        let mut any = false;
-        while let Some(byte) = self.peek() {
-            if byte.is_ascii_digit() {
-                value = value
-                    .checked_mul(10)
-                    .and_then(|partial| partial.checked_add((byte - b'0') as u32))
-                    .ok_or(ParseError::Overflow)?;
-                any = true;
-                self.cursor += 1;
-            } else {
-                break;
-            }
-        }
-        Ok(if any { Some(value) } else { None })
+        let digits = self.take_while(u8::is_ascii_digit);
+        let value =
+            digits.iter().try_fold(0u32, |value, digit| value.checked_mul(10)?.checked_add(u32::from(digit - b'0')));
+        let value = value.ok_or(ParseError::Overflow)?;
+        Ok((!digits.is_empty()).then_some(value))
+    }
+
+    /// Like [`read_digits`](Self::read_digits), but fails with `reason` if there are none.
+    fn require_digits(&mut self, reason: &'static str) -> Result<u32, ParseError> {
+        self.read_digits()?.ok_or(ParseError::Malformed { position: self.cursor, reason })
     }
 
     fn read_token(&mut self) -> Result<Token, ParseError> {
         let position = self.cursor;
         let leading = self.read_digits()?;
-        let next = self.peek();
-        if matches!(next, Some(b'd' | b'D')) {
+        if matches!(self.peek(), Some(b'd' | b'D')) {
             self.cursor += 1;
-            let sides = self
-                .read_digits()?
-                .ok_or(ParseError::Malformed { position: self.cursor, reason: "expected digits after 'd'" })?;
-            Ok(Token::Dice { count: leading.unwrap_or(1), sides })
-        } else {
-            let value = leading.ok_or(ParseError::Malformed { position, reason: "expected number or dice term" })?;
-            Ok(Token::Number(value))
+            let sides = self.require_digits("expected digits after 'd'")?;
+            return Ok(Token::Dice { count: leading.unwrap_or(1), sides });
         }
+        leading.map(Token::Number).ok_or(ParseError::Malformed { position, reason: "expected number or dice term" })
     }
 
     fn read_options(&mut self) -> Result<Options, ParseError> {
@@ -197,35 +169,25 @@ impl<'a> Lexer<'a> {
         loop {
             self.skip_whitespace();
             let position = self.cursor;
-            let destination = match self.peek().map(|byte| byte.to_ascii_lowercase()) {
-                Some(b'k') => {
-                    self.cursor += 1;
-                    match self.bump().map(|byte| byte.to_ascii_lowercase()) {
-                        Some(b'h') => &mut options.keep_highest,
-                        Some(b'l') => &mut options.keep_lowest,
-                        _ => return Err(ParseError::Malformed { position, reason: "expected 'kh' or 'kl'" }),
-                    }
+            let mut next = || self.bump().map(|byte| byte.to_ascii_lowercase());
+            let destination = match next() {
+                Some(b'k') => match next() {
+                    Some(b'h') => &mut options.keep_highest,
+                    Some(b'l') => &mut options.keep_lowest,
+                    _ => return Err(ParseError::Malformed { position, reason: "expected 'kh' or 'kl'" }),
+                },
+                Some(b'r') => &mut options.reroll_at_or_below,
+                Some(b'e') => &mut options.explode_at_or_above,
+                _ => {
+                    self.cursor = position;
+                    return Ok(options);
                 }
-                Some(b'r') => {
-                    self.cursor += 1;
-                    &mut options.reroll_at_or_below
-                }
-                Some(b'e') => {
-                    self.cursor += 1;
-                    &mut options.explode_at_or_above
-                }
-                _ => break,
             };
             if destination.is_some() {
                 return Err(ParseError::Malformed { position, reason: "duplicate modifier" });
             }
-            *destination =
-                Some(self.read_digits()?.ok_or(ParseError::Malformed {
-                    position: self.cursor,
-                    reason: "expected digits after modifier",
-                })?);
+            *destination = Some(self.require_digits("expected digits after modifier")?);
         }
-        Ok(options)
     }
 }
 

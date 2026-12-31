@@ -1,12 +1,14 @@
 //! Requests and validation for cached trajectory playback.
 
-use std::fmt;
+use std::iter::repeat_n;
 
 use bevy::prelude::*;
+use itertools::Itertools;
+use thiserror::Error;
 
-use crate::dice::{DiceRoll, DieKind, MAX_OPTION_ITERATIONS, RollOutcome};
+use crate::dice::{DiceRoll, DiceTerm, DieKind, MAX_OPTION_ITERATIONS, RollOutcome};
 
-use crate::sim::MAX_DICE_PER_ROLL;
+use crate::sim::{MAX_DICE_PER_ROLL, SimulationError};
 
 /// Requests a cached throw, optionally with externally supplied final faces.
 #[derive(Message, Clone, Reflect)]
@@ -33,86 +35,80 @@ pub struct RollFailed {
 }
 
 /// Failures encountered while preparing or playing a cached roll.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Error)]
 pub enum RollFailure {
-    InvalidOutcome(OutcomeError),
+    #[error("invalid outcome: {0}")]
+    InvalidOutcome(#[from] OutcomeError),
+    #[error("arena no longer exists")]
     MissingArena,
+    #[error("arena diceset no longer exists")]
     MissingDiceset,
+    #[error("diceset asset is unavailable")]
     AssetUnavailable,
+    #[error("dice geometry cannot map the requested faces")]
     InvalidGeometry,
+    #[error("simulation did not produce a usable throw")]
     SimulationFailed,
+    #[error("arena changed during playback")]
     ArenaChanged,
+    #[error("dice were removed during playback")]
     DiceRemoved,
 }
 
-impl fmt::Display for RollFailure {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidOutcome(err) => write!(formatter, "invalid outcome: {err}"),
-            Self::MissingArena => formatter.write_str("arena no longer exists"),
-            Self::MissingDiceset => formatter.write_str("arena diceset no longer exists"),
-            Self::AssetUnavailable => formatter.write_str("diceset asset is unavailable"),
-            Self::InvalidGeometry => formatter.write_str("dice geometry cannot map the requested faces"),
-            Self::SimulationFailed => formatter.write_str("simulation did not produce a usable throw"),
-            Self::ArenaChanged => formatter.write_str("arena changed during playback"),
-            Self::DiceRemoved => formatter.write_str("dice were removed during playback"),
-        }
-    }
-}
-
-impl std::error::Error for RollFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InvalidOutcome(err) => Some(err),
-            _ => None,
+impl From<SimulationError> for RollFailure {
+    fn from(err: SimulationError) -> Self {
+        match err {
+            SimulationError::InvalidInput => Self::InvalidGeometry,
+            SimulationError::DidNotSettle => Self::SimulationFailed,
         }
     }
 }
 
 /// Invalid expression settings or externally supplied outcome data.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub enum OutcomeError {
+    #[error("expression must contain at least one dice term")]
     NoDice,
+    #[error("invalid dice options")]
     InvalidOptions,
+    #[error("outcome term count does not match the expression")]
     TermCount,
+    #[error("outcome dice count does not match its terms")]
     DiceCount,
+    #[error("outcome die kind does not match its term")]
     DieKind,
+    #[error("outcome die value is outside its face range")]
     DieValue,
+    #[error("outcome die sign does not match its term")]
     DieSign,
+    #[error("outcome total does not match its dice and adjustment")]
     Total,
+    #[error("roll exceeds the physical dice limit")]
     TooManyDice,
 }
 
-impl fmt::Display for OutcomeError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::NoDice => "expression must contain at least one dice term",
-            Self::InvalidOptions => "invalid dice options",
-            Self::TermCount => "outcome term count does not match the expression",
-            Self::DiceCount => "outcome dice count does not match its terms",
-            Self::DieKind => "outcome die kind does not match its term",
-            Self::DieValue => "outcome die value is outside its face range",
-            Self::DieSign => "outcome die sign does not match its term",
-            Self::Total => "outcome total does not match its dice and adjustment",
-            Self::TooManyDice => "roll exceeds the physical dice limit",
-        })
-    }
+/// Physical dice needed to show one die of `kind`.
+fn bodies(kind: DieKind) -> u64 {
+    if kind == DieKind::D100 { 2 } else { 1 }
 }
 
-impl std::error::Error for OutcomeError {}
+/// `count` dice after the term's keep modifiers.
+fn kept(term: &DiceTerm, count: u32) -> u32 {
+    [term.options.keep_highest, term.options.keep_lowest].into_iter().flatten().fold(count, u32::min)
+}
 
 /// Validates expression options and its initial physical body count.
 pub fn validate_roll(roll: &DiceRoll) -> Result<(), OutcomeError> {
     if roll.terms.is_empty() {
         return Err(OutcomeError::NoDice);
     }
-    let mut body_count = 0u64;
+    let mut body_count = 0;
     for term in roll.terms.iter() {
         term.options.validate_for(term.kind).map_err(|_| OutcomeError::InvalidOptions)?;
         if term.count == 0 {
             return Err(OutcomeError::DiceCount);
         }
-        body_count += u64::from(term.count) * if term.kind == DieKind::D100 { 2 } else { 1 };
+        body_count += u64::from(term.count) * bodies(term.kind);
         if body_count > MAX_DICE_PER_ROLL as u64 {
             return Err(OutcomeError::TooManyDice);
         }
@@ -123,21 +119,11 @@ pub fn validate_roll(roll: &DiceRoll) -> Result<(), OutcomeError> {
 /// Canonical base composition after keep modifiers, excluding additional explosions.
 pub fn base_composition(roll: &DiceRoll) -> Result<Vec<DieKind>, OutcomeError> {
     validate_roll(roll)?;
-    let mut kinds = Vec::new();
-    for term in roll.terms.iter() {
-        let mut count = term.count;
-        for limit in [term.options.keep_highest, term.options.keep_lowest].into_iter().flatten() {
-            count = count.min(limit);
-        }
-        for _ in 0..count {
-            kinds.push(term.kind);
-            if term.kind == DieKind::D100 {
-                kinds.push(DieKind::D10);
-            }
-        }
-    }
-    kinds.sort_by_key(|kind| kind.mesh_index());
-    Ok(kinds)
+    let kinds = roll.terms.iter().flat_map(|term| {
+        let ones = (term.kind == DieKind::D100).then_some(DieKind::D10);
+        repeat_n([Some(term.kind), ones], kept(term, term.count) as usize).flatten().flatten()
+    });
+    Ok(kinds.sorted_by_key(|kind| kind.mesh_index()).collect())
 }
 
 /// Validates untrusted final dice without indexing through unchecked term lengths.
@@ -146,33 +132,26 @@ pub fn validate_outcome(roll: &DiceRoll, outcome: &RollOutcome) -> Result<(), Ou
     if outcome.term_lengths.len() != roll.terms.len() {
         return Err(OutcomeError::TermCount);
     }
-    let length_sum = outcome.term_lengths.iter().try_fold(0usize, |acc, &len| acc.checked_add(len as usize));
-    if length_sum != Some(outcome.dice.len()) {
+    if outcome.term_lengths.iter().map(|&len| u64::from(len)).sum::<u64>() != outcome.dice.len() as u64 {
         return Err(OutcomeError::DiceCount);
     }
-    let mut offset = 0;
+    let mut dice = outcome.dice.as_slice();
     let mut body_count = 0;
     let mut total = roll.adjustment;
-    for (term, &len) in roll.terms.iter().zip(outcome.term_lengths.iter()) {
-        let mut minimum_count = term.count;
-        let mut maximum_count = term.count;
-        if term.options.explode_at_or_above.is_some_and(|threshold| threshold <= term.kind.sides()) {
-            maximum_count = maximum_count.saturating_add(MAX_OPTION_ITERATIONS);
-        }
-        for limit in [term.options.keep_highest, term.options.keep_lowest].into_iter().flatten() {
-            minimum_count = minimum_count.min(limit);
-            maximum_count = maximum_count.min(limit);
-        }
-        if len < minimum_count || len > maximum_count {
+    for (term, &len) in roll.terms.iter().zip(&outcome.term_lengths) {
+        let explodes = term.options.explode_at_or_above.is_some_and(|threshold| threshold <= term.kind.sides());
+        let extra = if explodes { MAX_OPTION_ITERATIONS } else { 0 };
+        if !(kept(term, term.count)..=kept(term, term.count.saturating_add(extra))).contains(&len) {
             return Err(OutcomeError::DiceCount);
         }
-        body_count += len as usize * if term.kind == DieKind::D100 { 2 } else { 1 };
-        if body_count > MAX_DICE_PER_ROLL {
+        body_count += u64::from(len) * bodies(term.kind);
+        if body_count > MAX_DICE_PER_ROLL as u64 {
             return Err(OutcomeError::TooManyDice);
         }
-        let end = offset + len as usize;
+        let (term_dice, rest) = dice.split_at(len as usize);
+        dice = rest;
         let mut term_total = 0i32;
-        for die in outcome.dice[offset..end].iter() {
+        for die in term_dice {
             if die.kind != term.kind {
                 return Err(OutcomeError::DieKind);
             }
@@ -185,12 +164,8 @@ pub fn validate_outcome(roll: &DiceRoll, outcome: &RollOutcome) -> Result<(), Ou
             term_total = term_total.saturating_add(die.value as i32);
         }
         total = total.saturating_add(if term.negate { -term_total } else { term_total });
-        offset = end;
     }
-    if total != outcome.total {
-        return Err(OutcomeError::Total);
-    }
-    Ok(())
+    if total == outcome.total { Ok(()) } else { Err(OutcomeError::Total) }
 }
 
 #[cfg(test)]

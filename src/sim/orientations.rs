@@ -1,11 +1,12 @@
 //! Per-kind face direction table loaded from a diceset gltf.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
 use bevy::log::warn;
 use bevy::math::{Quat, Vec3};
+use serde::Deserialize;
 
 use crate::dice::DieKind;
 
@@ -31,20 +32,35 @@ impl PartialEq for DiceOrientations {
 impl DiceOrientations {
     /// All faces of `kind`.
     pub fn faces(&self, kind: DieKind) -> &[Face] {
-        self.by_kind.get(&kind).map(|faces| faces.as_slice()).unwrap_or(&[])
+        self.by_kind.get(&kind).map_or(&[], Vec::as_slice)
     }
 
-    /// Label of the face that points most toward +Y after `rotation`.
+    /// The face that points most toward +Y after `rotation`.
+    pub fn top_face(&self, kind: DieKind, rotation: Quat) -> Option<&Face> {
+        let height = |face: &Face| (rotation * face.direction).y;
+        self.faces(kind).iter().max_by(|left, right| height(left).total_cmp(&height(right)))
+    }
+
+    /// Label of the [`top_face`](Self::top_face).
     pub fn up_face(&self, kind: DieKind, rotation: Quat) -> Option<&str> {
-        let faces = self.by_kind.get(&kind)?;
-        let mut best: Option<(f32, &str)> = None;
-        for face in faces {
-            let world_y = (rotation * face.direction).y;
-            if best.is_none_or(|(best_y, _)| world_y > best_y) {
-                best = Some((world_y, face.label.as_str()));
+        self.top_face(kind, rotation).map(|face| face.label.as_str())
+    }
+
+    /// Vertices on the flat faces of `kind`; the rounding between them would only slow collisions down.
+    pub fn face_corners(&self, kind: DieKind, vertices: &[Vec3]) -> Vec<Vec3> {
+        // A d4 is labeled by its corners, so its flat faces lie opposite the labels.
+        let directions = self.faces(kind).iter().flat_map(|face| [face.direction, -face.direction]);
+        let mut corners: Vec<Vec3> = Vec::new();
+        for direction in directions {
+            let height = vertices.iter().map(|vertex| vertex.dot(direction)).fold(f32::NEG_INFINITY, f32::max);
+            let lowest = height - height.abs() * 1e-4;
+            for vertex in vertices.iter().filter(|vertex| vertex.dot(direction) >= lowest) {
+                if !corners.contains(vertex) {
+                    corners.push(*vertex);
+                }
             }
         }
-        best.map(|(_, label)| label)
+        corners
     }
 }
 
@@ -61,53 +77,40 @@ pub fn load_orientations(path: impl AsRef<Path>) -> DiceOrientations {
 /// Load orientations from in-memory gltf bytes. Accepts either a `.gltf`
 /// text JSON or a `.glb` binary container.
 pub fn load_orientations_from_bytes(bytes: &[u8]) -> DiceOrientations {
-    let json_bytes = match extract_gltf_json(bytes) {
-        Some(slice) => slice,
-        None => bytes,
-    };
-    let Ok(json) = serde_json::from_slice::<serde_json::Value>(json_bytes) else {
-        warn!("could not parse gltf bytes");
-        return DiceOrientations::default();
-    };
-    let Some(table) =
-        json.get("extras").and_then(|extras| extras.get("dice_orientations")).and_then(|table| table.as_object())
-    else {
-        return DiceOrientations::default();
-    };
-    let mut by_kind: HashMap<DieKind, Vec<Face>> = HashMap::new();
-    for (die_name, faces) in table {
-        let Some(kind) = DieKind::from_asset_name(die_name) else { continue };
-        let Some(faces) = faces.as_object() else { continue };
-        for (label, value) in faces {
-            let Some(array) = value.as_array() else { continue };
-            if array.len() != 3 {
-                continue;
-            }
-            let x = array[0].as_f64().unwrap_or(0.0) as f32;
-            let y = array[1].as_f64().unwrap_or(0.0) as f32;
-            let z = array[2].as_f64().unwrap_or(0.0) as f32;
-            let raw = Vec3::new(x, y, z);
-            if raw.length_squared() < 1e-6 {
-                continue;
-            }
-            by_kind.entry(kind).or_default().push(Face { label: label.clone(), direction: raw.normalize() });
+    let gltf: GltfExtras = match serde_json::from_slice(glb_json(bytes).unwrap_or(bytes)) {
+        Ok(gltf) => gltf,
+        Err(err) => {
+            warn!("could not read dice orientations: {err}");
+            return DiceOrientations::default();
         }
-    }
-    DiceOrientations { by_kind: Arc::new(by_kind) }
+    };
+    let by_kind = gltf.extras.dice_orientations.into_iter().filter_map(|(die_name, faces)| {
+        let faces = faces.into_iter().filter_map(|(label, direction)| {
+            Some(Face { label, direction: Vec3::from_array(direction).try_normalize()? })
+        });
+        Some((DieKind::from_asset_name(&die_name)?, faces.collect()))
+    });
+    DiceOrientations { by_kind: Arc::new(by_kind.collect()) }
 }
 
-fn extract_gltf_json(bytes: &[u8]) -> Option<&[u8]> {
-    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
-        return None;
-    }
-    let chunk_length = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
-    let chunk_type = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
-    if chunk_type != 0x4E4F_534A {
-        return None;
-    }
-    let start = 20usize;
-    let end = start.checked_add(chunk_length)?;
-    bytes.get(start..end)
+/// The part of a gltf document that describes dice.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct GltfExtras {
+    extras: DiceExtras,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct DiceExtras {
+    dice_orientations: BTreeMap<String, BTreeMap<String, [f32; 3]>>,
+}
+
+/// The JSON chunk that opens a binary gltf container.
+fn glb_json(bytes: &[u8]) -> Option<&[u8]> {
+    let chunk = bytes.strip_prefix(b"glTF")?.get(8..)?;
+    let (length, chunk) = chunk.split_first_chunk()?;
+    chunk.strip_prefix(b"JSON")?.get(..u32::from_le_bytes(*length) as usize)
 }
 
 #[cfg(test)]
@@ -156,6 +159,16 @@ mod tests {
         let orientations = load_orientations_from_bytes(GLTF_JSON.as_bytes());
         let identity = Quat::IDENTITY;
         assert_eq!(orientations.up_face(DieKind::D6, identity), Some("1"));
+    }
+
+    #[test]
+    fn face_corners_leave_out_the_rounding() {
+        let orientations = load_orientations_from_bytes(GLTF_JSON.as_bytes());
+        let top = [Vec3::new(1.0, 1.0, 1.0), Vec3::new(-1.0, 1.0, 1.0)];
+        let bottom = [Vec3::new(1.0, -1.0, 1.0), Vec3::new(-1.0, -1.0, 1.0)];
+        let rounding = [Vec3::new(1.05, 0.9, 1.0), Vec3::new(1.05, -0.9, 1.0)];
+        let corners = orientations.face_corners(DieKind::D6, &[top, bottom, rounding].concat());
+        assert_eq!(corners, [top, bottom].concat());
     }
 
     #[test]

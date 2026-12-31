@@ -26,7 +26,7 @@ pub struct CacheKey {
 /// Simulation inputs of an arena; meshes are indexed by [`DieKind::mesh_index`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArenaStamp {
-    configuration: [u32; 18],
+    configuration: Vec<u32>,
     diceset: Entity,
     meshes: [Option<AssetId<Mesh>>; DieKind::ALL.len()],
     orientations: DiceOrientations,
@@ -178,7 +178,8 @@ pub fn prepare_geometry(template: &SimulationTemplate) -> Result<PreparedGeometr
         let prepared = geometry.prepared.get_or_init(|| {
             let symmetry = FaceSymmetries::new(*kind, &template.orientations, &geometry.vertices)
                 .map_err(|_| RollFailure::InvalidGeometry)?;
-            let collider = Collider::convex_hull(&geometry.vertices).ok_or(RollFailure::InvalidGeometry)?;
+            let corners = template.orientations.face_corners(*kind, &geometry.vertices);
+            let collider = Collider::convex_hull(&corners).ok_or(RollFailure::InvalidGeometry)?;
             Ok((collider, Arc::new(symmetry)))
         });
         let (collider, symmetry) = prepared.as_ref().map_err(Clone::clone)?;
@@ -254,27 +255,9 @@ fn make_stamp(
     meshes: [Option<AssetId<Mesh>>; DieKind::ALL.len()],
     orientations: &DiceOrientations,
 ) -> ArenaStamp {
-    let configuration = [
-        arena.center.x,
-        arena.center.y,
-        arena.center.z,
-        arena.size.x,
-        arena.size.y,
-        arena.size.z,
-        gravity.x,
-        gravity.y,
-        gravity.z,
-        arena.physics.restitution,
-        arena.physics.friction,
-        arena.physics.angular_damping,
-        arena.physics.linear_damping,
-        arena.spawn.speed,
-        arena.spawn.speed_min_factor,
-        arena.spawn.speed_jitter,
-        arena.spawn.vertical_velocity_fraction,
-        arena.spawn.angular_speed_factor,
-    ]
-    .map(f32::to_bits);
+    // Bits rather than numbers, so that even NaN counts as unchanged.
+    let vectors = [arena.center, arena.size, gravity].into_iter().flat_map(|vector| vector.to_array());
+    let configuration = vectors.chain(arena.tuning()).map(f32::to_bits).collect();
     ArenaStamp { configuration, diceset, meshes, orientations: orientations.clone() }
 }
 
@@ -376,8 +359,9 @@ mod tests {
         let geometry = prepare_geometry(&template).unwrap();
         let recording = RecordedThrow {
             kinds: template.kinds.clone(),
-            positions: vec![[0.0; 3]; 2].into_boxed_slice(),
-            rotations: vec![Quat::IDENTITY.to_array(); 2].into_boxed_slice(),
+            impacts: Box::default(),
+            positions: [Vec3::ZERO; 2].into(),
+            rotations: [Quat::IDENTITY; 2].into(),
         };
         let rotations = corrections(&template, &geometry, &recording, &[1, 6]).unwrap();
         for (rotation, label) in rotations.iter().zip(["1", "6"]) {

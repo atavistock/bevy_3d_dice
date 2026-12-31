@@ -1,0 +1,19 @@
+// Dice looks by name. Colors are "#rrggbb", or "#rrggbbaa" for see-through dice.
+// Optional fields:
+//   roughness: 0 is polished, 1 is chalky; 0.22 if left out.
+//   metallic: 1 for bare metal; 0 if left out.
+//   edges: color of a metal band along every edge; none if left out.
+//   edge_width: reach of that band onto the faces; 0.05 if left out.
+{
+    "plain_white": (body: "#edece7", ink: "#080809"),
+    "plain_black": (body: "#0f0f11", ink: "#f2f1ed"),
+    "white_silver": (body: "#edece7", ink: "#080809", edges: "#c9d2dc"),
+    "black_gold": (body: "#0f0f11", ink: "#fff0c4", edges: "#e3a93c"),
+    "halloween": (body: "#121112", ink: "#ff8c0d"),
+    "metal": (body: "#c7c9cf", ink: "#141417", roughness: 0.28, metallic: 1.0),
+    "clear_orange": (body: "#ff6b0db3", ink: "#ffffff"),
+    "copper": (body: "#d9824a", ink: "#ffffff"),
+    "emerald": (body: "#0a6b4c", ink: "#fff0c4", edges: "#e3a93c"),
+    "garnet": (body: "#8f1027", ink: "#fff0c4", edges: "#e3a93c"),
+    "midnight": (body: "#1d3a94", ink: "#f4f7ff", edges: "#c9d2dc"),
+}

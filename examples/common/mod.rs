@@ -44,6 +44,36 @@ pub fn top_down_camera_on_layers(height: f32, extra_layers: &[u8]) -> impl Bundl
 
 // === Visual helpers ===
 
+/// Spawns a felt tabletop at y = 0 for dice to cast shadows on.
+pub fn spawn_table(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    commands.spawn((
+        Mesh3d(meshes.add(Plane3d::default().mesh().size(80.0, 80.0))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.10, 0.20, 0.22),
+            perceptual_roughness: 1.0,
+            reflectance: 0.1,
+            ..default()
+        })),
+    ));
+}
+
+/// Soft room light for the table. Dice get theirs from the plugin's studio.
+pub fn room_light(images: &mut Assets<Image>) -> impl Bundle {
+    EnvironmentMapLight {
+        intensity: 420.0,
+        ..EnvironmentMapLight::hemispherical_gradient(
+            images,
+            Color::srgb(0.75, 0.80, 0.88),
+            Color::srgb(0.40, 0.40, 0.42),
+            Color::srgb(0.10, 0.09, 0.08),
+        )
+    }
+}
+
 /// Draws each arena floor boundary with gizmos; physics walls exist only in simulation.
 pub fn draw_arena_borders(mut gizmos: Gizmos, arenas: Query<&DiceArena>) {
     for arena in arenas.iter() {
@@ -146,6 +176,7 @@ struct SmokeTest {
     capture_at: Option<f64>,
 }
 
+#[expect(clippy::too_many_arguments, reason = "a system lists everything it reads")]
 fn smoke_test(
     mut state: ResMut<SmokeTest>,
     time: Res<Time<Real>>,

@@ -14,6 +14,26 @@ pub struct SimulationArena {
     pub spawn: SpawnConfig,
 }
 
+impl SimulationArena {
+    /// Every throw and physics setting as a plain number; all of them must be finite and at least zero.
+    pub fn tuning(&self) -> [f32; 9] {
+        let DicePhysicsConfig { restitution, friction, angular_damping, linear_damping } = self.physics;
+        let SpawnConfig { speed, speed_min_factor, speed_jitter, vertical_velocity_fraction, angular_speed_factor } =
+            self.spawn;
+        [
+            restitution,
+            friction,
+            angular_damping,
+            linear_damping,
+            speed,
+            speed_min_factor,
+            speed_jitter,
+            vertical_velocity_fraction,
+            angular_speed_factor,
+        ]
+    }
+}
+
 impl Default for SimulationArena {
     fn default() -> Self {
         Self {
@@ -62,7 +82,7 @@ pub struct SpawnConfig {
 impl Default for SpawnConfig {
     fn default() -> Self {
         Self {
-            speed: 15.0,
+            speed: 13.0,
             speed_min_factor: 0.9,
             speed_jitter: 0.2,
             vertical_velocity_fraction: 0.1,

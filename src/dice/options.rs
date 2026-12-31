@@ -1,5 +1,8 @@
+use std::cmp::Reverse;
+
 use bevy::reflect::Reflect;
 use rand::Rng;
+use thiserror::Error;
 
 use crate::dice::kind::DieKind;
 
@@ -20,13 +23,16 @@ pub struct Options {
 }
 
 /// Settings that would loop forever or never trigger for a given [`DieKind`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub enum OptionsError {
     /// `keep_highest` or `keep_lowest` was set to zero.
+    #[error("keep count must be at least 1")]
     KeepZero,
     /// `reroll_at_or_below` >= the die's max face, so every roll loops forever.
+    #[error("reroll threshold {reroll} must be below {sides}")]
     RerollNotBelowMax { reroll: u32, sides: u32 },
     /// `explode_at_or_above` <= 1, so every roll explodes forever.
+    #[error("explode threshold {explode} must be above 1")]
     ExplodeNotAboveMin { explode: u32 },
 }
 
@@ -57,18 +63,14 @@ impl Options {
 
     /// Rejects settings that would loop forever or never trigger for `kind`.
     pub fn validate_for(&self, kind: DieKind) -> Result<(), OptionsError> {
-        if matches!(self.keep_highest, Some(0)) || matches!(self.keep_lowest, Some(0)) {
+        if self.keep_highest == Some(0) || self.keep_lowest == Some(0) {
             return Err(OptionsError::KeepZero);
         }
-        if let Some(threshold) = self.reroll_at_or_below
-            && threshold >= kind.sides()
-        {
-            return Err(OptionsError::RerollNotBelowMax { reroll: threshold, sides: kind.sides() });
+        if let Some(reroll) = self.reroll_at_or_below.filter(|threshold| *threshold >= kind.sides()) {
+            return Err(OptionsError::RerollNotBelowMax { reroll, sides: kind.sides() });
         }
-        if let Some(threshold) = self.explode_at_or_above
-            && threshold <= 1
-        {
-            return Err(OptionsError::ExplodeNotAboveMin { explode: threshold });
+        if let Some(explode) = self.explode_at_or_above.filter(|threshold| *threshold <= 1) {
+            return Err(OptionsError::ExplodeNotAboveMin { explode });
         }
         Ok(())
     }
@@ -76,20 +78,15 @@ impl Options {
     /// What a die showing `value` asks for; reroll wins over explode, and a die explodes once.
     /// Thresholds outside the die's range never trigger.
     pub fn modifier_for(&self, kind: DieKind, value: u32, explosion: Explosion) -> Option<Modifier> {
-        if let Some(threshold) = self.reroll_at_or_below
-            && threshold < kind.sides()
-            && value <= threshold
+        if self.reroll_at_or_below.is_some_and(|threshold| threshold < kind.sides() && value <= threshold) {
+            Some(Modifier::Reroll)
+        } else if explosion == Explosion::Available
+            && self.explode_at_or_above.is_some_and(|threshold| value >= threshold)
         {
-            return Some(Modifier::Reroll);
+            Some(Modifier::Explode)
+        } else {
+            None
         }
-        if let Some(threshold) = self.explode_at_or_above
-            && threshold <= kind.sides()
-            && explosion == Explosion::Available
-            && value >= threshold
-        {
-            return Some(Modifier::Explode);
-        }
-        None
     }
 
     /// Runs reroll + explode (sharing one [`MAX_OPTION_ITERATIONS`] budget) then keep.
@@ -116,11 +113,13 @@ impl Options {
 
     /// RNG-free trim of `rolls` in place.
     pub fn apply_keep(&self, rolls: &mut Vec<u32>) {
-        if let Some(count) = self.keep_highest {
-            keep(rolls, count, Keep::Highest);
+        if let Some(count) = self.keep_highest.filter(|count| (*count as usize) < rolls.len()) {
+            rolls.sort_unstable_by_key(|value| Reverse(*value));
+            rolls.truncate(count as usize);
         }
-        if let Some(count) = self.keep_lowest {
-            keep(rolls, count, Keep::Lowest);
+        if let Some(count) = self.keep_lowest.filter(|count| (*count as usize) < rolls.len()) {
+            rolls.sort_unstable();
+            rolls.truncate(count as usize);
         }
     }
 }
@@ -141,26 +140,6 @@ pub enum Explosion {
     Available,
     /// The die already added its extra die.
     Spent,
-}
-
-/// Which end of the sorted rolls [`keep`] retains.
-#[derive(Clone, Copy)]
-enum Keep {
-    Highest,
-    Lowest,
-}
-
-/// Sorts `rolls` toward the kept end and truncates to `count`.
-fn keep(rolls: &mut Vec<u32>, count: u32, end: Keep) {
-    let count = count as usize;
-    if count >= rolls.len() {
-        return;
-    }
-    match end {
-        Keep::Highest => rolls.sort_unstable_by(|first, second| second.cmp(first)),
-        Keep::Lowest => rolls.sort_unstable(),
-    }
-    rolls.truncate(count);
 }
 
 #[cfg(test)]

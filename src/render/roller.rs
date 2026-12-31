@@ -1,11 +1,12 @@
 //! Roll API: [`DiceRoller`] system param plus [`RollRequest`]/[`RollComplete`] messages.
 
-use std::fmt;
-
+use bevy::ecs::query::QuerySingleError;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
+use thiserror::Error;
 
-use crate::dice::{DiceRoll, ParseError, RollOutcome};
+use crate::dice::{DiceRoll, DieKind, ParseError, RollOutcome};
+use crate::sim::ImpactSurface;
 
 use super::arena::DefaultArena;
 use super::cached_roll::{OutcomeError, PrecomputeRequest, RollRequest, validate_outcome, validate_roll};
@@ -19,55 +20,42 @@ pub struct RollComplete {
     pub arena: Entity,
 }
 
+/// Emitted when a die strikes something during playback; drives sounds, particles, or shake.
+#[derive(Message, Clone, Copy, Debug, Reflect)]
+pub struct DiceImpact {
+    pub arena: Entity,
+    pub die: Entity,
+    pub kind: DieKind,
+    /// World position of the die's center.
+    pub position: Vec3,
+    /// From just audible near 0.0 to the hardest hits at 1.0.
+    pub strength: f32,
+    pub surface: ImpactSurface,
+}
+
 /// Reasons [`DiceRoller::roll`] (no-arena form) can fail.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Error)]
 pub enum NoDefaultArena {
     /// Zero entities carry the [`DefaultArena`] marker.
+    #[error("no DefaultArena in the world")]
     None,
     /// More than one entity carries the [`DefaultArena`] marker.
+    #[error("multiple DefaultArenas in the world")]
     Ambiguous,
 }
 
 /// Reasons [`DiceRoller::roll_expr`] can fail.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Error)]
 pub enum RollError {
     /// The expression failed to parse.
-    Parse(ParseError),
+    #[error("parse error: {0}")]
+    Parse(#[from] ParseError),
     /// No (or multiple) [`DefaultArena`] entities exist.
-    Arena(NoDefaultArena),
+    #[error(transparent)]
+    Arena(#[from] NoDefaultArena),
     /// The supplied outcome is inconsistent with the expression.
-    Outcome(OutcomeError),
-}
-
-impl fmt::Display for RollError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            RollError::Outcome(err) => write!(formatter, "invalid outcome: {err}"),
-            RollError::Parse(err) => write!(formatter, "parse error: {err}"),
-            RollError::Arena(NoDefaultArena::None) => write!(formatter, "no DefaultArena in the world"),
-            RollError::Arena(NoDefaultArena::Ambiguous) => write!(formatter, "multiple DefaultArenas in the world"),
-        }
-    }
-}
-
-impl std::error::Error for RollError {}
-
-impl From<ParseError> for RollError {
-    fn from(err: ParseError) -> Self {
-        RollError::Parse(err)
-    }
-}
-
-impl From<NoDefaultArena> for RollError {
-    fn from(err: NoDefaultArena) -> Self {
-        RollError::Arena(err)
-    }
-}
-
-impl From<OutcomeError> for RollError {
-    fn from(err: OutcomeError) -> Self {
-        RollError::Outcome(err)
-    }
+    #[error("invalid outcome: {0}")]
+    Outcome(#[from] OutcomeError),
 }
 
 /// Monotonic roll-id counter shared by [`DiceRoller`].
@@ -93,24 +81,30 @@ pub struct DiceRoller<'w, 's> {
     next_roll_id: ResMut<'w, NextRollId>,
 }
 
-impl<'w, 's> DiceRoller<'w, 's> {
+impl DiceRoller<'_, '_> {
+    fn default_arena(&self) -> Result<Entity, NoDefaultArena> {
+        self.default_arena.single().map_err(|err| match err {
+            QuerySingleError::NoEntities(_) => NoDefaultArena::None,
+            QuerySingleError::MultipleEntities(_) => NoDefaultArena::Ambiguous,
+        })
+    }
+
+    fn submit(&mut self, arena: Entity, roll: DiceRoll, outcome: Option<RollOutcome>) -> u64 {
+        self.next_roll_id.value = self.next_roll_id.value.wrapping_add(1);
+        let roll_id = self.next_roll_id.value;
+        self.writer.write(RollRequest { roll_id, roll, arena, outcome });
+        roll_id
+    }
+
     /// Submits `roll` to the [`DefaultArena`]; errors if zero or multiple
     /// arenas carry that marker. Accepts [`DiceRoll`] or `&DiceRoll`.
     pub fn roll(&mut self, roll: impl Into<DiceRoll>) -> Result<u64, NoDefaultArena> {
-        let mut iter = self.default_arena.iter();
-        let arena = iter.next().ok_or(NoDefaultArena::None)?;
-        if iter.next().is_some() {
-            return Err(NoDefaultArena::Ambiguous);
-        }
-        Ok(self.roll_in(arena, roll))
+        Ok(self.roll_in(self.default_arena()?, roll))
     }
 
     /// Queues a cached throw in `arena`, waiting for refill when empty; returns its roll id.
     pub fn roll_in(&mut self, arena: Entity, roll: impl Into<DiceRoll>) -> u64 {
-        self.next_roll_id.value = self.next_roll_id.value.wrapping_add(1);
-        let roll_id = self.next_roll_id.value;
-        self.writer.write(RollRequest { roll_id, roll: roll.into(), arena, outcome: None });
-        roll_id
+        self.submit(arena, roll.into(), None)
     }
 
     /// Submits validated final faces to `arena` for cached trajectory playback.
@@ -122,20 +116,12 @@ impl<'w, 's> DiceRoller<'w, 's> {
     ) -> Result<u64, OutcomeError> {
         let roll = roll.into();
         validate_outcome(&roll, &outcome)?;
-        self.next_roll_id.value = self.next_roll_id.value.wrapping_add(1);
-        let roll_id = self.next_roll_id.value;
-        self.writer.write(RollRequest { roll_id, roll, arena, outcome: Some(outcome) });
-        Ok(roll_id)
+        Ok(self.submit(arena, roll, Some(outcome)))
     }
 
     /// Submits validated final faces to the default arena.
     pub fn roll_with_outcome(&mut self, roll: impl Into<DiceRoll>, outcome: RollOutcome) -> Result<u64, RollError> {
-        let mut arenas = self.default_arena.iter();
-        let arena = arenas.next().ok_or(NoDefaultArena::None)?;
-        if arenas.next().is_some() {
-            return Err(NoDefaultArena::Ambiguous.into());
-        }
-        Ok(self.roll_in_with_outcome(arena, roll, outcome)?)
+        Ok(self.roll_in_with_outcome(self.default_arena()?, roll, outcome)?)
     }
 
     /// Fills the arena and expression queue without starting playback.
@@ -156,14 +142,12 @@ impl<'w, 's> DiceRoller<'w, 's> {
     /// }
     /// ```
     pub fn roll_expr(&mut self, expression: &str) -> Result<u64, RollError> {
-        let roll = DiceRoll::parse(expression)?;
-        Ok(self.roll(roll)?)
+        Ok(self.roll(DiceRoll::parse(expression)?)?)
     }
 
     /// Parses `expression` and submits to `arena`.
     pub fn roll_expr_in(&mut self, arena: Entity, expression: &str) -> Result<u64, RollError> {
-        let roll = DiceRoll::parse(expression)?;
-        Ok(self.roll_in(arena, roll))
+        Ok(self.roll_in(arena, DiceRoll::parse(expression)?))
     }
 }
 
@@ -172,7 +156,7 @@ mod tests {
     use bevy::ecs::system::SystemState;
 
     use super::*;
-    use crate::dice::{DieKind, RolledDie};
+    use crate::dice::RolledDie;
 
     #[test]
     fn rejected_outcome_does_not_consume_id_or_queue_request() {

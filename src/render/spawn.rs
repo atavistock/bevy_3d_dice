@@ -14,6 +14,13 @@ pub struct SpawnedDie {
     pub arena: Entity,
 }
 
+/// Despawns dice, some of which the host may already have removed.
+pub fn despawn_all(world: &mut World, dice: impl IntoIterator<Item = Entity>) {
+    for die in dice {
+        let _ = world.try_despawn(die);
+    }
+}
+
 pub fn despawn_orphaned_dice(
     mut commands: Commands,
     mut removed: RemovedComponents<DiceArena>,

@@ -1,6 +1,7 @@
 use std::fmt;
 
 use bevy::reflect::Reflect;
+use itertools::Itertools;
 use rand::Rng;
 
 use crate::dice::kind::DieKind;
@@ -23,17 +24,13 @@ impl DiceTerm {
     /// Writes `NdK` plus option suffixes (`kh2`, `kl1`, `r1`, `e6`) without a sign.
     fn fmt_unsigned(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}d{}", self.count, self.kind.sides())?;
-        if let Some(count) = self.options.keep_highest {
-            write!(formatter, "kh{count}")?;
-        }
-        if let Some(count) = self.options.keep_lowest {
-            write!(formatter, "kl{count}")?;
-        }
-        if let Some(threshold) = self.options.reroll_at_or_below {
-            write!(formatter, "r{threshold}")?;
-        }
-        if let Some(threshold) = self.options.explode_at_or_above {
-            write!(formatter, "e{threshold}")?;
+        let Options { keep_highest, keep_lowest, reroll_at_or_below, explode_at_or_above } = self.options;
+        for (suffix, value) in
+            [("kh", keep_highest), ("kl", keep_lowest), ("r", reroll_at_or_below), ("e", explode_at_or_above)]
+        {
+            if let Some(value) = value {
+                write!(formatter, "{suffix}{value}")?;
+            }
         }
         Ok(())
     }
@@ -139,28 +136,21 @@ pub struct RollOutcomeDisplay<'a> {
 
 impl<'a> fmt::Display for RollOutcomeDisplay<'a> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut first = true;
-        for (term_index, term) in self.roll.terms.iter().enumerate() {
-            let values: Vec<String> =
-                self.outcome.term_dice(term_index).iter().map(|die| die.value.to_string()).collect();
-            if first {
-                if term.negate {
-                    write!(formatter, "-")?;
-                }
-                first = false;
-            } else {
-                write!(formatter, "{}", if term.negate { " - " } else { " + " })?;
-            }
-            write!(formatter, "{}d{}({})", term.count, term.kind.sides(), values.join(","))?;
+        for (index, term) in self.roll.terms.iter().enumerate() {
+            let sign = match (index, term.negate) {
+                (0, false) => "",
+                (0, true) => "-",
+                (_, false) => " + ",
+                (_, true) => " - ",
+            };
+            let values = self.outcome.term_dice(index).iter().map(|die| die.value).format(",");
+            write!(formatter, "{sign}{}d{}({values})", term.count, term.kind.sides())?;
         }
-        if self.roll.adjustment != 0 {
-            if first {
-                write!(formatter, "{}", self.roll.adjustment)?;
-            } else if self.roll.adjustment > 0 {
-                write!(formatter, " + {}", self.roll.adjustment)?;
-            } else {
-                write!(formatter, " - {}", self.roll.adjustment.unsigned_abs())?;
-            }
+        match self.roll.adjustment {
+            0 => {}
+            adjustment if self.roll.terms.is_empty() => write!(formatter, "{adjustment}")?,
+            adjustment if adjustment > 0 => write!(formatter, " + {adjustment}")?,
+            adjustment => write!(formatter, " - {}", adjustment.unsigned_abs())?,
         }
         write!(formatter, " = {}", self.outcome.total)
     }
@@ -224,9 +214,7 @@ impl DiceRoll {
             let term_total = rolls.iter().fold(0i32, |acc, &value| acc.saturating_add(value as i32));
             total = total.saturating_add(if term.negate { -term_total } else { term_total });
             term_lengths.push(rolls.len() as u32);
-            for value in rolls {
-                dice.push(RolledDie { kind: term.kind, value, negate: term.negate });
-            }
+            dice.extend(rolls.into_iter().map(|value| RolledDie { kind: term.kind, value, negate: term.negate }));
         }
         RollOutcome { total, dice, term_lengths }
     }

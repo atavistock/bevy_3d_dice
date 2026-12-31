@@ -3,9 +3,11 @@
 //! physics and throw tuning.
 
 use bevy::camera::visibility::RenderLayers;
+use bevy::light::CascadeShadowConfigBuilder;
 use bevy::prelude::*;
 
-use super::plugin::DiceRenderLayer;
+use super::plugin::ArenaDefaults;
+use super::studio::StudioMaps;
 
 use crate::sim::{DicePhysicsConfig, SimulationArena, SpawnConfig};
 
@@ -109,29 +111,44 @@ impl DiceArena {
 #[reflect(Component)]
 pub struct DefaultArena;
 
-/// Spawns an overhead light for each newly added arena.
+/// Spawns an overhead light, and the studio if enabled, for each newly added arena.
 pub fn spawn_arena_lights(
     mut commands: Commands,
     new_arenas: Query<(Entity, &DiceArena), Added<DiceArena>>,
-    default_layer: Res<DiceRenderLayer>,
+    defaults: Res<ArenaDefaults>,
 ) {
     for (arena_entity, arena) in new_arenas.iter() {
-        spawn_arena_light(&mut commands, arena_entity, arena.center, arena.render_layer.unwrap_or(default_layer.layer));
+        let layer = arena.render_layer.unwrap_or(defaults.render_layer);
+        spawn_arena_light(&mut commands, arena_entity, arena, layer);
+        if defaults.studio {
+            let arena = arena.clone();
+            commands.queue(move |world: &mut World| {
+                world.init_resource::<StudioMaps>();
+                let probe = world.resource::<StudioMaps>().probe(&arena);
+                world.spawn((probe, ChildOf(arena_entity)));
+            });
+        }
         // Child lights require a parent transform for propagation.
-        commands.entity(arena_entity).insert_if_new(Transform::default());
+        commands.entity(arena_entity).insert_if_new((Transform::default(), Visibility::default()));
     }
 }
 
-/// Spawns an angled overhead light on the arena's render layer.
-fn spawn_arena_light(commands: &mut Commands, arena_entity: Entity, center: Vec3, layer: u8) {
-    let light = commands
-        .spawn((
-            DirectionalLight { illuminance: 10_000.0, shadow_maps_enabled: true, ..default() },
-            // Offset on X+Z so the light comes from above-corner; the dice
-            // pick up varying shading on each face as they tumble.
-            Transform::from_xyz(center.x + 5.0, center.y + 10.0, center.z + 5.0).looking_at(center, Vec3::Y),
-            RenderLayers::layer(layer as usize),
-        ))
-        .id();
-    commands.entity(arena_entity).add_child(light);
+/// Spawns an angled key light on the arena's render layer.
+fn spawn_arena_light(commands: &mut Commands, arena_entity: Entity, arena: &DiceArena, layer: u8) {
+    let reach = arena.size.length();
+    commands.spawn((
+        DirectionalLight { illuminance: 7_000.0, shadow_maps_enabled: true, ..default() },
+        // One tight cascade over the arena keeps the shadows of small dice crisp.
+        CascadeShadowConfigBuilder {
+            num_cascades: 2,
+            first_cascade_far_bound: reach * 2.0,
+            maximum_distance: reach * 5.0,
+            ..default()
+        }
+        .build(),
+        // Off-axis, so that tumbling faces catch the light one after another.
+        Transform::from_translation(arena.center + Vec3::new(4.0, 10.0, -4.0)).looking_at(arena.center, Vec3::Y),
+        RenderLayers::layer(layer as usize),
+        ChildOf(arena_entity),
+    ));
 }
